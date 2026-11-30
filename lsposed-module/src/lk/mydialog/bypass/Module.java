@@ -19,19 +19,30 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 /**
  * MyDialog (net.omobio.dialogsc) root/tamper + integrity bypass.
  *
- * Supports both v18.6.5 and v18.6.6+ (R8 synthetic Runnable refactor):
+ * Supports v18.6.5, v18.6.6 and v18.7.2 (R8 renames the synthetic Runnables
+ * on every release; the shape of the gates is stable):
  *
  *   1. INTEGRITY  In 18.6.5: MainActivity.b2(String,String) POST.
  *                 In 18.6.6: a.Pq0 (case 5) requests Play Integrity token;
  *                 a.Ja (case 7) consumes verdict (forced to success=true).
+ *                 In 18.7.2: a.Ja.<init>(Object,boolean,int) is still the
+ *                 verdict consumer; case index 7 runs runOnUiThread +
+ *                 finish() when the boolean is false. a.Pq0 is no longer a
+ *                 Runnable (it is an RN MotionEvent module), so the requester
+ *                 hook is skipped and a.mb0 is an unrelated holder - neither
+ *                 is bound.
  *
  *   2. KILL PATH  In 18.6.5: A1(int)/B1(int,boolean) funnels in MainActivity.
  *                 In 18.6.6: a.cs0 tamper thread and a.Yj toast runnable.
+ *                 In 18.7.2: the tamper thread is a.bs0 (a Thread; case int
+ *                 in field "a", captured activity in "b"). a.cs0 is a React
+ *                 Native host, not a Runnable, so it binds nothing. The toast
+ *                 runnable is still a.Yj.
  *                 Universal Activity.finish() suppressor on MainActivity blocks
  *                 any security-originated kill.
  *
  *   3. CHECKS     Individual probes on MainActivity (l, m, n, o, p, q, r, s)
- *                 and external probe helpers (a.HV.r TracerPid, a.Nm1.a RootBeer).
+ *                 and external probe helpers (a.HV.r TracerPid, a.Mm1.a RootBeer).
  *
  *   4. FRAMEWORK  Settings.Secure.getInt / File.exists / isUserAMonkey.
  */
@@ -74,6 +85,19 @@ public class Module implements IXposedHookLoadPackage {
             "N1", "J1", "E1", "L1", "D1", "F1", "M1", "G1", "I1",
             "H1", "O1", "x1", "y1"
     };
+
+    /* ---- 18.7.2 class names --------------------------------------------- */
+    /* R8 renames these on every release. On 18.7.2 the old tamper runner
+       (a.cs0) is a React Native host and the old requester (a.Pq0) an RN
+       module, both without run(); hookCs0()/hookPq0() still try them so a
+       18.6.6 install keeps working, and log "absent" here. */
+    private static final String C_TAMPER = "a.bs0";           /* 18.7.2 runner; 18.6.6 was a.cs0 */
+    private static final String C_VERDICT = "a.Ja";           /* unchanged */
+    private static final String C_TOAST = "a.Yj";             /* unchanged */
+
+    /* 18.7.2 probe helpers (renamed)                                        */
+    private static final String C_TRACERPID = "a.I10";        /* was a.HV */
+    private static final String C_ROOTBEER = "a.Mm1";         /* was a.Nm1 */
 
     /* ---- 4. framework hardening (name-stable) --------------------------- */
     private static final Set<String> HIDE_SETTINGS = new HashSet<String>(Arrays.asList(
@@ -146,35 +170,95 @@ public class Module implements IXposedHookLoadPackage {
     }
 
     /* ===================================================================== */
-    /*  18.6.6+ synthetic runnable hooks                                     */
+    /*  Synthetic runnable hooks (18.6.6 / 18.7.x)                           */
     /* ===================================================================== */
 
     private static boolean hookCs0(ClassLoader cl) {
-        try {
-            Class<?> cls = XposedHelpers.findClass("a.cs0", cl);
-            XposedHelpers.findAndHookMethod(cls, "run", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) {
-                    try {
-                        int a = XposedHelpers.getIntField(p.thisObject, "a");
-                        if (a == 0 || a == 1) {
-                            XposedBridge.log(TAG + "  suppressed a.cs0.run(case " + a + ") [root/tamper thread]");
-                            p.setResult(null);
-                        }
-                    } catch (Throwable ignored) {
-                    }
-                }
-            });
-            bound++;
-            XposedBridge.log(TAG + "  bound   a.cs0.run() [root/tamper runner]");
-            return true;
-        } catch (Throwable t) {
-            skipped++;
-            XposedBridge.log(TAG + "  absent  a.cs0.run()");
-            return false;
-        }
+        return hookTamperRunners(cl, "a.cs0", C_TAMPER);
     }
 
+    /** A field on {@code obj}'s class whose current value is the captured
+     *  MainActivity, or null. The dex declares it as {@code Object} (a
+     *  {@code check-cast} narrows it at use sites), so a declared-type match
+     *  never fires - match the runtime value instead. */
+    private static java.lang.reflect.Field activityField(Object obj) {
+        Class<?> c = obj.getClass();
+        while (c != null && c != Object.class) {
+            for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+                if (f.getType() != Object.class) {
+                    continue;
+                }
+                try {
+                    f.setAccessible(true);
+                    Object v = f.get(obj);
+                    if (v != null && MA.equals(v.getClass().getName())) {
+                        return f;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    /**
+     * Root/tamper background threads, suppressed only for the security case.
+     * The same run() bodies also do ordinary startup work.
+     *
+     * 18.6.6: a.cs0 (case int in field "a"). 18.7.2: a.bs0, a Thread whose
+     * case int is field "a" and whose captured activity is an Object-typed
+     * field holding a MainActivity. The packed-switch in a.bs0.run() routes
+     * case 0 to the probe + finish() block and case 1 to an equivalent block
+     * (that one after a leading super.run()), so both cases are suppressed;
+     * the activity is resolved by runtime value because field names and
+     * declared types are not stable across releases.
+     */
+    private static boolean hookTamperRunners(ClassLoader cl, String oldName, String newName) {
+        boolean any = false;
+        String[] names = {oldName, newName};
+        for (int i = 0; i < names.length; i++) {
+            try {
+                final String tag = names[i];
+                Class<?> cls = XposedHelpers.findClass(tag, cl);
+                XposedHelpers.findAndHookMethod(cls, "run", new XC_MethodHook() {
+                    @Override
+                    protected void beforeHookedMethod(MethodHookParam p) {
+                        try {
+                            int a = XposedHelpers.getIntField(p.thisObject, "a");
+                            if (a != 0 && a != 1) {
+                                return;
+                            }
+                            if (activityField(p.thisObject) == null) {
+                                XposedBridge.log(TAG + "  WARN " + tag
+                                        + ".run: no captured MainActivity; not suppressing case " + a);
+                                return;
+                            }
+                            XposedBridge.log(TAG + "  suppressed " + tag + ".run(case " + a
+                                    + ") [root/tamper thread]");
+                            p.setResult(null);
+                        } catch (Throwable t) {
+                            XposedBridge.log(TAG + "  WARN " + tag + ".run: " + t);
+                        }
+                    }
+                });
+                bound++;
+                markSecurityFrame(tag);
+                XposedBridge.log(TAG + "  bound   " + tag + ".run() [root/tamper runner]");
+                any = true;
+            } catch (Throwable t) {
+                skipped++;
+                XposedBridge.log(TAG + "  absent  " + names[i] + ".run()");
+            }
+        }
+        return any;
+    }
+
+    /**
+     * 18.6.6 only: a.Pq0 (case 5) requests the Play Integrity token.
+     * On 18.7.2 a.Pq0 is an RN MotionEvent module with no run(), so this binds
+     * nothing there; the verdict is neutralised in hookJa() instead.
+     */
     private static boolean hookPq0(ClassLoader cl) {
         try {
             Class<?> cls = XposedHelpers.findClass("a.Pq0", cl);
@@ -192,9 +276,12 @@ public class Module implements IXposedHookLoadPackage {
                 }
             });
             bound++;
+            markSecurityFrame("a.Pq0");
             XposedBridge.log(TAG + "  bound   a.Pq0.run() [Play Integrity requester]");
             return true;
         } catch (Throwable t) {
+            /* Expected on 18.7.2+: the requester is the IntegrityHelper RN
+               module now, and the verdict hook below covers it. */
             skipped++;
             XposedBridge.log(TAG + "  absent  a.Pq0.run()");
             return false;
@@ -203,7 +290,7 @@ public class Module implements IXposedHookLoadPackage {
 
     private static boolean hookJa(ClassLoader cl) {
         try {
-            Class<?> cls = XposedHelpers.findClass("a.Ja", cl);
+            Class<?> cls = XposedHelpers.findClass(C_VERDICT, cl);
             XposedHelpers.findAndHookConstructor(cls, Object.class, boolean.class, int.class, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
@@ -211,25 +298,25 @@ public class Module implements IXposedHookLoadPackage {
                         int type = (Integer) p.args[2];
                         if (type == 7 && p.args[0] != null && MA.equals(p.args[0].getClass().getName())) {
                             p.args[1] = Boolean.TRUE;
-                            XposedBridge.log(TAG + "  forced a.Ja integrity verdict success=true");
+                            XposedBridge.log(TAG + "  forced " + C_VERDICT + " integrity verdict success=true");
                         }
                     } catch (Throwable ignored) {
                     }
                 }
             });
             bound++;
-            XposedBridge.log(TAG + "  bound   a.Ja.<init>() [integrity verdict consumer]");
+            XposedBridge.log(TAG + "  bound   " + C_VERDICT + ".<init>() [integrity verdict consumer]");
             return true;
         } catch (Throwable t) {
             skipped++;
-            XposedBridge.log(TAG + "  absent  a.Ja.<init>()");
+            XposedBridge.log(TAG + "  absent  " + C_VERDICT + ".<init>()");
             return false;
         }
     }
 
     private static boolean hookYj(ClassLoader cl) {
         try {
-            Class<?> cls = XposedHelpers.findClass("a.Yj", cl);
+            Class<?> cls = XposedHelpers.findClass(C_TOAST, cl);
             XposedHelpers.findAndHookMethod(cls, "run", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
@@ -245,7 +332,8 @@ public class Module implements IXposedHookLoadPackage {
                 }
             });
             bound++;
-            XposedBridge.log(TAG + "  bound   a.Yj.run() [security toast runner]");
+            markSecurityFrame(C_TOAST);
+            XposedBridge.log(TAG + "  bound   " + C_TOAST + ".run() [security toast runner]");
             return true;
         } catch (Throwable t) {
             skipped++;
@@ -370,6 +458,26 @@ public class Module implements IXposedHookLoadPackage {
         }
     }
 
+    /* Active security frames, filled in as the tamper/toast hooks bind: only a
+       class that actually declared run() in this install is treated as a
+       security frame, so a name that is a gate in one release and unrelated in
+       another (a.cs0, a.Pq0 on 18.7.2) cannot over-suppress ordinary finish().
+       Nested synthetic lambdas keep the name with a "$<n>" suffix. */
+    private static final Set<String> SECURITY_FRAMES = new HashSet<String>();
+
+    private static void markSecurityFrame(String className) {
+        SECURITY_FRAMES.add(className);
+    }
+
+    private static boolean isSecurityRunner(String className) {
+        String base = className;
+        int dollar = base.indexOf('$');
+        if (dollar > 0) {
+            base = base.substring(0, dollar);
+        }
+        return SECURITY_FRAMES.contains(base);
+    }
+
     private static boolean isSecurityKill() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             return true;
@@ -379,8 +487,7 @@ public class Module implements IXposedHookLoadPackage {
         for (int i = 0; i < n; i++) {
             String cn = st[i].getClassName();
             String mn = st[i].getMethodName();
-            if (cn.contains("cs0") || cn.contains("Ja") || cn.contains("Yj")
-                    || cn.contains("Pq0") || cn.contains("Ve0") || cn.contains("nb0")) {
+            if (isSecurityRunner(cn)) {
                 return true;
             }
             if (MA.equals(cn) && ("A1".equals(mn) || "B1".equals(mn) || "W1".equals(mn))) {
@@ -422,14 +529,23 @@ public class Module implements IXposedHookLoadPackage {
         /* tier 1: integrity */
         boolean integPost = bindFirst(ma, M_INTEGRITY, Boolean.TRUE, String.class, String.class);
         boolean integConsumer = bindFirst(ma, M_INTEGRITY_CONSUMER, null, boolean.class);
-        boolean integ1866Pq0 = hookPq0(cl);
+        hookPq0(cl);
         boolean integ1866Ja = hookJa(cl);
 
-        boolean integCovered = integPost || (integ1866Pq0 && integ1866Ja) || integConsumer;
+        /* The verdict consumer is the choke point. On 18.7.2 a.Ja.run() case 7
+           only runs runOnUiThread + finish() when field b is false, and the
+           (Object,boolean,int) ctor stores its boolean there, so forcing it to
+           true skips both. The requester hook is a bonus that 18.7.2 dropped,
+           so it is NOT required for coverage. */
+        boolean integCovered = integPost || integ1866Ja || integConsumer;
         if (!integCovered) {
             criticalMissing = true;
             XposedBridge.log(TAG + "  MISS integrity hooks " + Arrays.toString(M_INTEGRITY)
-                    + " / " + Arrays.toString(M_INTEGRITY_CONSUMER) + " / a.Pq0 / a.Ja");
+                    + " / " + Arrays.toString(M_INTEGRITY_CONSUMER) + " / a.Pq0 / "
+                    + C_VERDICT);
+        } else if (!integPost && !integConsumer && integ1866Ja) {
+            XposedBridge.log(TAG + "  note: integrity covered by " + C_VERDICT
+                    + " (forces a case-7 MainActivity verdict to success)");
         }
 
         /* tier 2: kill path (primary & fallback) */
@@ -459,9 +575,11 @@ public class Module implements IXposedHookLoadPackage {
             bindIfPresent(cl, MA, M_CHECKS_1865[i], Boolean.FALSE);
         }
 
-        /* 18.6.6 external probes */
+        /* 18.6.6 external probes (renamed in 18.7.2) */
         bindIfPresent(cl, "a.HV", "r", Boolean.FALSE);
         bindIfPresent(cl, "a.Nm1", "a", Boolean.FALSE, Context.class);
+        bindIfPresent(cl, C_TRACERPID, "w", Boolean.FALSE);
+        bindIfPresent(cl, C_ROOTBEER, "a", Boolean.FALSE, Context.class);
 
         /* helpers used by the React Native bridge */
         bindIfPresent(cl, "net.omobio.dialogsc.Utils", "e", Boolean.FALSE, Context.class);

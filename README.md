@@ -121,11 +121,13 @@ Four tiers, in order of stability:
 
 1. **Integrity** -
    - In 18.6.5: `b2` → `true`. Because `b2` *is* the network call, this neutralises the verdict and stops the failing Play Integrity token from leaving the device. `P1(boolean)` is a secondary verdict consumer hook.
-   - In 18.6.6+: `a.Pq0` (case 5) suppresses the integrity token request; `a.Ja` (case 7) forces `success=true` in the verdict consumer.
+   - In 18.6.6: `a.Pq0` (case 5) suppresses the integrity token request; `a.Ja` (case 7) forces `success=true` in the verdict consumer.
+   - In 18.7.2: the token request is the RN module `IntegrityHelper`; `a.Ja` (constructor case 7, arg0 a `MainActivity`) still forces `success=true`. `a.Pq0` is no longer a `Runnable` (it is an RN `MotionEvent` module) and `a.mb0` is an unrelated holder, so neither is hooked.
 2. **Kill path** -
    - In 18.6.5: `A1` / `B1` funnels in `MainActivity`.
-   - In 18.6.6+: `a.cs0.run()` (cases 0 & 1) tamper threads and `a.Yj.run()` (case 7) toast runner are suppressed. Universal `Activity.finish()` suppressor on `MainActivity` blocks kills from background threads or security check callers.
-3. **Checks** - individual probes, best-effort. In 18.6.5: `D1`, `F1`, `M1`, etc. In 18.6.6+: `r`, `m`, `n`, `l`, `o`, `p`, `q`, `s`, `a.HV.r`, `a.Nm1.a`.
+   - In 18.6.6: `a.cs0.run()` (cases 0 & 1) tamper threads and `a.Yj.run()` (case 7) toast runner are suppressed.
+   - In 18.7.2: the tamper thread is `a.bs0.run()` (a `Thread`; case int in field `a`), and `a.cs0` is a React Native host with no `run()`. `a.Yj.run()` is unchanged. The `Activity.finish()` suppressor blocks every background-thread kill outright, and matches security-check callers on the main thread by the frames of the hooks that actually bound.
+3. **Checks** - individual probes, best-effort. In 18.6.5: `D1`, `F1`, `M1`, etc. In 18.6.6+: `r`, `m`, `n`, `l`, `o`, `p`, `q`, `s`, `a.HV.r`, `a.Nm1.a`. In 18.7.2 the last two are `a.I10.w` and `a.Mm1.a` (the module binds both spellings).
 4. **Framework** - `Settings.Secure.getInt` (`adb_enabled`,
   `development_settings_enabled`), `File.exists` (curated root/magisk/frida
    path list) and `ActivityManager.isUserAMonkey()`. These names never change,
@@ -150,6 +152,42 @@ MyDialogBypass:   suppressed a.Pq0.run(case 5) [Play Integrity requester]
 MyDialogBypass:   suppressed a.cs0.run(case 1) [root/tamper thread]
 ```
 
+## Verified probe map (18.7.2)
+
+Checked against the dex of the installed build with `dexdump` (`adb shell su -c
+'dexdump -d classesN.dex'` on the pulled base APK). R8 moved the gates again;
+several classes the previous notes named are no longer gates at all:
+
+| 18.6.6 | 18.7.2 | role |
+|---|---|---|
+| `a.cs0` (cases 0/1) | `a.bs0` (cases 0/1) | root/tamper thread (`Thread`; case int in field `a`) |
+| `a.cs0` | *not a Runnable* | now a `DefaultReactNativeHost` (`getJSMainModuleName`, `getPackages`, …) |
+| `a.Pq0` (case 5) | *not a Runnable* | now an RN `MotionEvent` module (`a.z80`); token request is `IntegrityHelper` |
+| `a.mb0` | *not a gate* | generic holder; unrelated code merged into it |
+| `a.Ja` (case 7) | `a.Ja` (constructor case 7) | integrity verdict -> `runOnUiThread` + `finish()` |
+| `a.Yj` (case 7) | `a.Yj` (case 7) | security `Toast` runner |
+| `a.nb0` (POST) | `a.nb0` | old integrity POST thread; not a `Runnable` here, so not hooked |
+| `a.HV.r()` | `a.I10.w()` | TracerPid debug probe |
+| `a.Nm1.a(Context)` | `a.Mm1.a(Context)` | RootBeer check |
+
+`MainActivity`'s own probes (`l`, `m`, `n`, `o`, `p`, `q`, `r`, `s`) and the
+framework tier are name-stable in this build.
+
+Notes for the next update:
+
+- `a.bs0.run()` starts with a `packed-switch` on field `a`: case 0 runs the
+  probe block (`isUserAMonkey`, `a.I10.w()`, `a.Mm1.a(ctx)`,
+  `MainActivity.s()/q()/r()/l()/m()`, the `adb_enabled` /
+  `development_settings_enabled` reads and a `finish()`), and case 1 runs the
+  same block after a leading `super.run()`. The module suppresses both cases,
+  never the whole `run()`, and resolves the captured activity by its runtime
+  value (the dex declares it as `Object`).
+- `a.Ja` has two constructors, `(Object,boolean,int)` and `(boolean,Object,int)`.
+  Only the first is the security one. Its ctor stores the boolean in field
+  `b`, and `run()` case `7` only reaches `runOnUiThread` + `finish()` when `b`
+  is false, so the module forces `success=true` only when arg0 is a
+  `MainActivity` and the case is `7`.
+
 ## When MyDialog updates
 
 R8 renames every app member on each release, so the `M_*` arrays go stale the
@@ -165,6 +203,21 @@ Two facts make recovery mechanical:
   touching.
 
 ### Recovery procedure
+
+The one-command path (needs `androguard`: `pip install androguard`, or point
+`PYTHON` at a venv that has it):
+
+```sh
+lsposed-module/tools/update-module.sh            # analyse, auto-apply a rename, rebuild, install, verify
+lsposed-module/tools/update-module.sh --dry-run  # analyse only; never edits or installs
+```
+
+It pulls the base APK off the device, rediscovers the gate classes, and either
+rewrites the three constants it knows about and rebuilds, or stops with exit
+code 3 and a list of shapes it could not resolve. Read the caveats below before
+relying on it.
+
+The manual path, if you want to see the parts:
 
 ```sh
 # 1. pull the new build off the device (tap "update" first, or grab the APK)
@@ -201,6 +254,53 @@ Read the output, don't just paste it. A *rename* is mechanical, but a
 moves into native code, a new probe feeds a different kill path - makes the tool
 print `!!` or propose a wrong-shaped method, and you have to work through
 [The two gates](#the-two-gates) by hand.
+
+#### `find-gates.py` cannot see the 18.6.6+ gates
+
+It only decompiles `MainActivity`, and from 18.6.6 the obfuscated gate classes
+live in another dex with no MainActivity strings of their own. So on 18.7.2 its
+`M_KILL1`/`M_KILL2` come out empty (`{}`) or `!! NOT FOUND` depending on whether
+the `MainActivity` dump happens to call `finish()`; either way they do not name
+the gate. Its "Play Integrity requester" hint is a regex over the whole
+decompiled file (first `new Thread(new X(this, N)).start()`), not a real
+requester. Do not paste either.
+
+That gap is why `tools/redisc.py` exists: it reads the dex directly, so every
+gate is in scope. It finds the tamper runner and the requester by *shape*
+(strings plus call graph), not by name. The verification column is 18.7.2 as
+checked with `dexdump`:
+
+| gate | found as | 18.7.2 |
+|---|---|---|
+| tamper runner | `run()` containing an `adb_enabled` / `development_settings_enabled` / `isUserAMonkey` / `TracerPid` string and invoking a `MainActivity` probe | `a.bs0` |
+| verdict consumer | a `Runnable` whose `run()` calls `runOnUiThread` + `finish()` and builds the toast runner | `a.Ja` (case 7) |
+| toast runner | a `run()` calling `Toast.makeText` + `show()` | `a.Yj` |
+| integrity requester | app-owned class calling `requestIntegrityToken` | `IntegrityHelper` (not hooked; `a.Ja` covers the verdict) |
+| probes | MainActivity methods no MainActivity method calls | `l`, `m`, `n`, `o`, `p`, `q`, `r`, `s` |
+
+The script prints `PURE RENAME - safe to auto-apply` or `STRUCTURAL`, and
+`update-module.sh` refuses the automatic edit unless the former - but see the
+caveats below before trusting that message on a new build.
+
+### Recovery procedure caveats
+
+`update-module.sh` is a starting point, not a guarantee:
+
+- **Exit code 3 means structural.** It lists the shapes that failed to resolve
+  and does not touch any file. Other failures (missing `androguard`, no device,
+  keystore mismatch) exit 1 with a message.
+- **The rewrite sets `C_TAMPER` (the `hookTamperRunners` second argument),
+  `C_VERDICT` and `C_TOAST`.** It does **not** update `C_TRACERPID` /
+  `C_ROOTBEER` - check the probe helpers by hand after a release. The
+  `finish()` guard's own list of security frames is derived from whichever
+  hooks actually bind, so it needs no edit.
+- **"Pure rename" can be wrong.** On 18.7.2 the gate names moved *and* two of
+  them (`a.cs0` and `a.Pq0`) changed kind, which a shape-based check can still read
+  as a rename. When it does, verify the new names against `dexdump` before
+  installing - the README table above is what a correct map looks like.
+- `Module.java.bak` is written before the edit and restored if the build fails,
+  but left in place after a successful run.
+
 
 ### What survives an update with no edit
 
